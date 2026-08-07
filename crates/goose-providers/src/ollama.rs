@@ -18,6 +18,8 @@ use futures::TryStreamExt;
 use reqwest::{Response, StatusCode};
 use rmcp::model::Tool;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::pin;
 use tokio_stream::StreamExt;
@@ -37,6 +39,9 @@ pub const OLLAMA_KNOWN_MODELS: &[&str] = &[
     "qwen3-coder:480b-cloud",
 ];
 pub const OLLAMA_DOC_URL: &str = "https://ollama.com/library";
+
+static SHOW_CONTEXT_CACHE: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 // Ollama-specific retry config: large models can take 30-120s to load into memory,
 // during which Ollama returns 500 errors. Use more retries with gradual backoff
@@ -188,6 +193,23 @@ impl OllamaProvider {
             .await?
             .ok_or_else(|| ProviderError::RequestFailed("No models array in response".to_string()))
     }
+
+    async fn fetch_context_limit_from_show(&self, model_name: &str) -> Option<usize> {
+        let payload = json!({ "model": model_name });
+        let response = self
+            .api_client
+            .request("api/show")
+            .response_post(&payload)
+            .await
+            .ok()?;
+
+        if !response.status().is_success() {
+            return None;
+        }
+
+        let json: Value = response.json().await.ok()?;
+        parse_context_limit_from_show(&json)
+    }
 }
 
 pub async fn fetch_ollama_model_names(
@@ -228,6 +250,51 @@ pub async fn fetch_ollama_model_names(
 
     names.sort();
     Ok(Some(names))
+}
+
+/// Extract the running context window from an Ollama `/api/show` response.
+///
+/// Ollama exposes two relevant fields:
+/// - `parameters`: a newline-delimited string where `num_ctx` is the actual
+///   running window size (may be smaller than the model max due to GPU VRAM).
+/// - `model_info`: an object with `*.context_length` keys giving the GGUF
+///   metadata max.
+///
+/// We prefer `parameters.num_ctx` because it reflects the real allocation.
+/// When absent (model has no custom Modelfile params), we fall back to
+/// `model_info` to at least get the GGUF max instead of DEFAULT_CONTEXT_LIMIT.
+fn parse_context_limit_from_show(json: &Value) -> Option<usize> {
+    if let Some(params) = json.get("parameters").and_then(|v| v.as_str()) {
+        if let Some(ctx) = parse_num_ctx_from_parameters(params) {
+            return Some(ctx);
+        }
+    }
+
+    json.get("model_info")
+        .and_then(|info| info.as_object())
+        .and_then(|obj| {
+            obj.iter().find_map(|(key, value)| {
+                key.ends_with(".context_length")
+                    .then(|| value.as_u64().map(|n| n as usize))
+                    .flatten()
+            })
+        })
+}
+
+fn parse_num_ctx_from_parameters(parameters: &str) -> Option<usize> {
+    for line in parameters.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("num_ctx") {
+            if let Some(val) = parts.next() {
+                if let Ok(n) = val.parse::<usize>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn resolve_ollama_num_ctx(options: &OllamaOptions, model_config: &ModelConfig) -> Option<usize> {
@@ -402,6 +469,38 @@ impl Provider for OllamaProvider {
             OLLAMA_MAX_RETRY_INTERVAL_MS,
         )
         .transient_only()
+    }
+
+    async fn get_context_limit(&self, model_config: &ModelConfig) -> Result<usize, ProviderError> {
+        if let Some(limit) = model_config.context_limit {
+            return Ok(limit);
+        }
+
+        if let Some(cached) = SHOW_CONTEXT_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&model_config.model_name).copied())
+        {
+            return Ok(cached);
+        }
+
+        const SHOW_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+        let probed = tokio::time::timeout(
+            SHOW_PROBE_TIMEOUT,
+            self.fetch_context_limit_from_show(&model_config.model_name),
+        )
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(limit) = probed {
+            if let Ok(mut cache) = SHOW_CONTEXT_CACHE.lock() {
+                cache.insert(model_config.model_name.clone(), limit);
+            }
+            return Ok(limit);
+        }
+
+        Ok(model_config.context_limit())
     }
 
     async fn stream(
@@ -763,5 +862,46 @@ mod tests {
             payload.get("stream_options").is_none(),
             "stream_options should be removed when OLLAMA_STREAM_USAGE=false"
         );
+    }
+
+    #[test]
+    fn parse_num_ctx_from_parameters_extracts_value() {
+        let params = "num_keep\t24\ntemperature\t0.7\nnum_ctx\t32768\ntop_k\t20";
+        assert_eq!(parse_num_ctx_from_parameters(params), Some(32768));
+    }
+
+    #[test]
+    fn parse_num_ctx_from_parameters_returns_none_when_absent() {
+        let params = "num_keep\t24\ntemperature\t0.7";
+        assert_eq!(parse_num_ctx_from_parameters(params), None);
+    }
+
+    #[test]
+    fn parse_num_ctx_from_parameters_ignores_zero() {
+        let params = "num_ctx\t0";
+        assert_eq!(parse_num_ctx_from_parameters(params), None);
+    }
+
+    #[test]
+    fn parse_context_limit_prefers_parameters_over_model_info() {
+        let json = serde_json::json!({
+            "parameters": "num_ctx\t32768",
+            "model_info": { "llama.context_length": 262144 }
+        });
+        assert_eq!(parse_context_limit_from_show(&json), Some(32768));
+    }
+
+    #[test]
+    fn parse_context_limit_falls_back_to_model_info() {
+        let json = serde_json::json!({
+            "model_info": { "general.architecture": "qwen2", "qwen2.context_length": 131072 }
+        });
+        assert_eq!(parse_context_limit_from_show(&json), Some(131072));
+    }
+
+    #[test]
+    fn parse_context_limit_returns_none_when_neither_present() {
+        let json = serde_json::json!({ "modelfile": "FROM qwen3" });
+        assert_eq!(parse_context_limit_from_show(&json), None);
     }
 }
