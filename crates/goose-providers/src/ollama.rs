@@ -194,6 +194,8 @@ impl OllamaProvider {
             .ok_or_else(|| ProviderError::RequestFailed("No models array in response".to_string()))
     }
 
+    /// Probe `/api/show` for a configured context hint (see
+    /// [`parse_context_limit_from_show`]).
     async fn fetch_context_limit_from_show(&self, model_name: &str) -> Option<usize> {
         let payload = json!({ "model": model_name });
         let response = self
@@ -252,17 +254,26 @@ pub async fn fetch_ollama_model_names(
     Ok(Some(names))
 }
 
-/// Extract the running context window from an Ollama `/api/show` response.
+/// Extract a *configured* context window hint from an Ollama `/api/show` response.
 ///
-/// Ollama exposes two relevant fields:
-/// - `parameters`: a newline-delimited string where `num_ctx` is the actual
-///   running window size (may be smaller than the model max due to GPU VRAM).
-/// - `model_info`: an object with `*.context_length` keys giving the GGUF
-///   metadata max.
+/// This is intentionally **not** the live llama.cpp slot size. Ollama's public
+/// `/api/show` (and often `/api/ps`) report the Modelfile / request *target*
+/// (`PARAMETER num_ctx`), not the warm-runner `-c` that may already be loaded,
+/// and not a VRAM- or `OLLAMA_CONTEXT_LENGTH`-clamped allocation. Clients that
+/// need a hard ceiling should still set `GOOSE_CONTEXT_LIMIT` / measure
+/// `prompt_eval_count`, or unload and reload with a sticky `num_ctx`.
 ///
-/// We prefer `parameters.num_ctx` because it reflects the real allocation.
-/// When absent (model has no custom Modelfile params), we fall back to
-/// `model_info` to at least get the GGUF max instead of DEFAULT_CONTEXT_LIMIT.
+/// Fields used (best → fallback):
+/// - `parameters`: newline-delimited Modelfile params; `num_ctx` is the
+///   configured/requested window (better than Goose's 128k default when set).
+/// - `model_info.*.context_length`: GGUF architectural max (often huge, e.g.
+///   262k) — last resort only so we avoid DEFAULT_CONTEXT_LIMIT when `/api/show`
+///   works but has no `num_ctx` line.
+///
+/// Prefer `parameters.num_ctx` when present: it matches what a *fresh* load of
+/// this model would ask for, which is the right compaction baseline for most
+/// single-client setups. It can still overshoot a smaller warm runner on a
+/// shared GPU host.
 fn parse_context_limit_from_show(json: &Value) -> Option<usize> {
     if let Some(params) = json.get("parameters").and_then(|v| v.as_str()) {
         if let Some(ctx) = parse_num_ctx_from_parameters(params) {
@@ -471,6 +482,18 @@ impl Provider for OllamaProvider {
         .transient_only()
     }
 
+    /// Resolve the context limit used for Goose compaction / budgeting.
+    ///
+    /// Precedence:
+    /// 1. Explicit `model_config.context_limit` (`GOOSE_CONTEXT_LIMIT`) — wins,
+    ///    skips `/api/show`.
+    /// 2. Cached `/api/show` probe for this model name.
+    /// 3. Fresh `/api/show` probe (`parameters.num_ctx`, else GGUF
+    ///    `*.context_length`) with a short timeout.
+    /// 4. `ModelConfig::context_limit()` default (128k) if the probe fails.
+    ///
+    /// The probe returns Ollama's *configured* window, not a guarantee of the
+    /// currently loaded runner size on a shared server.
     async fn get_context_limit(&self, model_config: &ModelConfig) -> Result<usize, ProviderError> {
         if let Some(limit) = model_config.context_limit {
             return Ok(limit);
