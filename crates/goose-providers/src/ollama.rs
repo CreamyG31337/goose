@@ -42,6 +42,9 @@ pub const OLLAMA_DOC_URL: &str = "https://ollama.com/library";
 
 static SHOW_CONTEXT_CACHE: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Full Modelfile/request `num_ctx` from `/api/show` (not halved).
+static SHOW_NUM_CTX_CACHE: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 // Ollama-specific retry config: large models can take 30-120s to load into memory,
 // during which Ollama returns 500 errors. Use more retries with gradual backoff
@@ -59,9 +62,10 @@ const OLLAMA_MAX_RETRY_INTERVAL_MS: u64 = 15_000;
 /// explicit at the construction boundary.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OllamaOptions {
-    /// Explicit context window override from `GOOSE_INPUT_LIMIT`.
-    /// `None` when unset, zero, or invalid; the model's context limit is then
-    /// used as the fallback.
+    /// Explicit *usable prompt* budget from `GOOSE_INPUT_LIMIT` (not Ollama
+    /// `options.num_ctx`). `None` when unset, zero, or invalid.
+    /// Kept for parity with other providers; Ollama sticky `num_ctx` comes from
+    /// `/api/show` (full window), not this field.
     pub input_limit: Option<usize>,
     /// Whether to keep `stream_options` in the request (`OLLAMA_STREAM_USAGE`,
     /// default `true`).
@@ -194,8 +198,8 @@ impl OllamaProvider {
             .ok_or_else(|| ProviderError::RequestFailed("No models array in response".to_string()))
     }
 
-    /// Probe `/api/show` for a configured context hint (see
-    /// [`parse_context_limit_from_show`]).
+    /// Probe `/api/show` and cache both the full `num_ctx` and Goose's halved
+    /// usable prompt budget (see [`parse_context_limit_from_show`]).
     async fn fetch_context_limit_from_show(&self, model_name: &str) -> Option<usize> {
         let payload = json!({ "model": model_name });
         let response = self
@@ -210,7 +214,28 @@ impl OllamaProvider {
         }
 
         let json: Value = response.json().await.ok()?;
+        if let Some(full) = parse_configured_num_ctx_from_show(&json) {
+            if let Ok(mut cache) = SHOW_NUM_CTX_CACHE.lock() {
+                cache.insert(model_name.to_string(), full);
+            }
+        }
         parse_context_limit_from_show(&json)
+    }
+
+    fn cached_configured_num_ctx(&self, model_name: &str) -> Option<usize> {
+        SHOW_NUM_CTX_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(model_name).copied())
+    }
+
+    async fn ensure_configured_num_ctx(&self, model_name: &str) -> Option<usize> {
+        if let Some(cached) = self.cached_configured_num_ctx(model_name) {
+            return Some(cached);
+        }
+        // Populates SHOW_NUM_CTX_CACHE via fetch_context_limit_from_show.
+        let _ = self.fetch_context_limit_from_show(model_name).await;
+        self.cached_configured_num_ctx(model_name)
     }
 }
 
@@ -254,30 +279,25 @@ pub async fn fetch_ollama_model_names(
     Ok(Some(names))
 }
 
-/// Extract a *configured* context window hint from an Ollama `/api/show` response.
+/// Extract Goose's *usable prompt* budget from an Ollama `/api/show` response.
 ///
-/// This is intentionally **not** the live llama.cpp slot size. Ollama's public
-/// `/api/show` (and often `/api/ps`) report the Modelfile / request *target*
-/// (`PARAMETER num_ctx`), not the warm-runner `-c` that may already be loaded,
-/// and not a VRAM- or `OLLAMA_CONTEXT_LENGTH`-clamped allocation. Clients that
-/// need a hard ceiling should still set `GOOSE_CONTEXT_LIMIT` / measure
-/// `prompt_eval_count`, or unload and reload with a sticky `num_ctx`.
+/// Ollama allocates roughly half of `num_ctx` to the prompt and half to
+/// generation. `/api/show` reports the configured *full* window
+/// (`PARAMETER num_ctx`), so the compaction limit Goose should use is
+/// `num_ctx / 2`. This is still not the live warm-runner `-c`; send sticky
+/// `options.num_ctx` (full window) on each request to force a reload when
+/// another client loaded a smaller slot.
 ///
 /// Fields used (best → fallback):
-/// - `parameters`: newline-delimited Modelfile params; `num_ctx` is the
-///   configured/requested window (better than Goose's 128k default when set).
-/// - `model_info.*.context_length`: GGUF architectural max (often huge, e.g.
-///   262k) — last resort only so we avoid DEFAULT_CONTEXT_LIMIT when `/api/show`
-///   works but has no `num_ctx` line.
-///
-/// Prefer `parameters.num_ctx` when present: it matches what a *fresh* load of
-/// this model would ask for, which is the right compaction baseline for most
-/// single-client setups. It can still overshoot a smaller warm runner on a
-/// shared GPU host.
+/// - `parameters.num_ctx` → return `num_ctx / 2` (Ollama prompt half rule).
+/// - `model_info.*.context_length` (GGUF architectural max) → also halved as a
+///   last resort so we avoid DEFAULT_CONTEXT_LIMIT when `/api/show` works but
+///   has no `num_ctx` line. Prefer an explicit `GOOSE_CONTEXT_LIMIT` when the
+///   GGUF max is huge (e.g. 262k).
 fn parse_context_limit_from_show(json: &Value) -> Option<usize> {
     if let Some(params) = json.get("parameters").and_then(|v| v.as_str()) {
         if let Some(ctx) = parse_num_ctx_from_parameters(params) {
-            return Some(ctx);
+            return Some(ctx / 2);
         }
     }
 
@@ -290,6 +310,15 @@ fn parse_context_limit_from_show(json: &Value) -> Option<usize> {
                     .flatten()
             })
         })
+        .map(|ctx| ctx / 2)
+}
+
+/// Full configured `num_ctx` from `/api/show` (not halved). Used as sticky
+/// `options.num_ctx` so the runner matches the Modelfile window.
+fn parse_configured_num_ctx_from_show(json: &Value) -> Option<usize> {
+    json.get("parameters")
+        .and_then(|v| v.as_str())
+        .and_then(parse_num_ctx_from_parameters)
 }
 
 fn parse_num_ctx_from_parameters(parameters: &str) -> Option<usize> {
@@ -308,11 +337,31 @@ fn parse_num_ctx_from_parameters(parameters: &str) -> Option<usize> {
     None
 }
 
-fn resolve_ollama_num_ctx(options: &OllamaOptions, model_config: &ModelConfig) -> Option<usize> {
-    options.input_limit.or(model_config.context_limit)
+/// Resolve the full `options.num_ctx` to send to Ollama (not Goose's prompt budget).
+///
+/// `GOOSE_INPUT_LIMIT` / `GOOSE_CONTEXT_LIMIT` are usable *prompt* budgets and
+/// must never be sent as `num_ctx` (Ollama would only give ~half of that to the
+/// prompt). Sticky runner size comes from:
+/// 1. Cached/fresh `/api/show` configured `num_ctx` (full Modelfile window).
+/// 2. `2 * GOOSE_CONTEXT_LIMIT` — last resort so a prompt-budget pin still
+///    requests a runner large enough for Ollama's prompt-half rule.
+fn resolve_ollama_num_ctx(
+    _options: &OllamaOptions,
+    model_config: &ModelConfig,
+    configured_num_ctx: Option<usize>,
+) -> Option<usize> {
+    if let Some(ctx) = configured_num_ctx {
+        return Some(ctx);
+    }
+    model_config.context_limit.map(|limit| limit.saturating_mul(2))
 }
 
-fn apply_ollama_options(payload: &mut Value, options: &OllamaOptions, model_config: &ModelConfig) {
+fn apply_ollama_options(
+    payload: &mut Value,
+    options: &OllamaOptions,
+    model_config: &ModelConfig,
+    configured_num_ctx: Option<usize>,
+) {
     if let Some(obj) = payload.as_object_mut() {
         // Gate stream_options behind OLLAMA_STREAM_USAGE (default: true).
         // Older Ollama builds that don't support stream_options may stall before
@@ -335,8 +384,8 @@ fn apply_ollama_options(payload: &mut Value, options: &OllamaOptions, model_conf
             }
         }
 
-        // Apply num_ctx from context limit settings.
-        if let Some(limit) = resolve_ollama_num_ctx(options, model_config) {
+        // Sticky full-window num_ctx (separate from Goose's halved prompt budget).
+        if let Some(limit) = resolve_ollama_num_ctx(options, model_config, configured_num_ctx) {
             let options_value = obj.entry("options").or_insert_with(|| json!({}));
             if let Some(options_obj) = options_value.as_object_mut() {
                 options_obj.insert("num_ctx".to_string(), json!(limit));
@@ -492,8 +541,9 @@ impl Provider for OllamaProvider {
     ///    `*.context_length`) with a short timeout.
     /// 4. `ModelConfig::context_limit()` default (128k) if the probe fails.
     ///
-    /// The probe returns Ollama's *configured* window, not a guarantee of the
-    /// currently loaded runner size on a shared server.
+    /// The probe returns Ollama's *usable prompt* budget (`num_ctx / 2`), not
+    /// the full configured window and not a guarantee of the warm runner size.
+    /// Pair with sticky `options.num_ctx` (see `apply_ollama_options`).
     async fn get_context_limit(&self, model_config: &ModelConfig) -> Result<usize, ProviderError> {
         if let Some(limit) = model_config.context_limit {
             return Ok(limit);
@@ -541,7 +591,10 @@ impl Provider for OllamaProvider {
             &ImageFormat::OpenAi,
             true,
         )?;
-        apply_ollama_options(&mut payload, &self.options, model_config);
+        let configured_num_ctx = self
+            .ensure_configured_num_ctx(&model_config.model_name)
+            .await;
+        apply_ollama_options(&mut payload, &self.options, model_config, configured_num_ctx);
         let mut log = start_log(model_config, &payload)?;
 
         let response = self
@@ -762,23 +815,29 @@ mod tests {
 
     #[test]
     fn test_apply_ollama_options_uses_input_limit() {
+        // GOOSE_INPUT_LIMIT must not become options.num_ctx (would half the window).
         let options = OllamaOptions {
-            input_limit: Some(8192),
-            ..Default::default()
+            input_limit: Some(28_000),
+            stream_usage: true,
+            chunk_timeout_secs: 120,
         };
-        let model_config = ModelConfig::new("qwen3").with_context_limit(Some(16_000));
+        let model_config = ModelConfig::new("test").with_context_limit(Some(28_000));
         let mut payload = json!({});
-        apply_ollama_options(&mut payload, &options, &model_config);
-        assert_eq!(payload["options"]["num_ctx"], 8192);
+        apply_ollama_options(&mut payload, &options, &model_config, Some(65_536));
+        assert_eq!(payload["options"]["num_ctx"], 65_536);
+        // Without show hint, fall back to 2× CONTEXT (prompt-budget pin).
+        let mut payload2 = json!({});
+        apply_ollama_options(&mut payload2, &options, &model_config, None);
+        assert_eq!(payload2["options"]["num_ctx"], 56_000);
     }
 
     #[test]
     fn test_apply_ollama_options_falls_back_to_context_limit() {
         let options = OllamaOptions::default();
-        let model_config = ModelConfig::new("qwen3").with_context_limit(Some(12_000));
+        let model_config = ModelConfig::new("test").with_context_limit(Some(12_000));
         let mut payload = json!({});
-        apply_ollama_options(&mut payload, &options, &model_config);
-        assert_eq!(payload["options"]["num_ctx"], 12_000);
+        apply_ollama_options(&mut payload, &options, &model_config, None);
+        assert_eq!(payload["options"]["num_ctx"], 24_000); // 2× Goose budget
     }
 
     #[test]
@@ -787,7 +846,7 @@ mod tests {
         let mut model_config = ModelConfig::new("qwen3");
         model_config.context_limit = None;
         let mut payload = json!({});
-        apply_ollama_options(&mut payload, &options, &model_config);
+        apply_ollama_options(&mut payload, &options, &model_config, None);
         assert!(payload.get("options").is_none());
     }
 
@@ -836,7 +895,7 @@ mod tests {
         )
         .unwrap();
 
-        apply_ollama_options(&mut payload, &options, &model_config);
+        apply_ollama_options(&mut payload, &options, &model_config, None);
 
         assert!(
             payload.get("stream_options").is_some(),
@@ -879,7 +938,7 @@ mod tests {
         )
         .unwrap();
 
-        apply_ollama_options(&mut payload, &options, &model_config);
+        apply_ollama_options(&mut payload, &options, &model_config, None);
 
         assert!(
             payload.get("stream_options").is_none(),
@@ -911,7 +970,7 @@ mod tests {
             "parameters": "num_ctx\t32768",
             "model_info": { "llama.context_length": 262144 }
         });
-        assert_eq!(parse_context_limit_from_show(&json), Some(32768));
+        assert_eq!(parse_context_limit_from_show(&json), Some(16384)); // num_ctx/2
     }
 
     #[test]
@@ -919,11 +978,38 @@ mod tests {
         let json = serde_json::json!({
             "model_info": { "general.architecture": "qwen2", "qwen2.context_length": 131072 }
         });
-        assert_eq!(parse_context_limit_from_show(&json), Some(131072));
+        assert_eq!(parse_context_limit_from_show(&json), Some(65536)); // GGUF/2
     }
 
     #[test]
-    fn parse_context_limit_returns_none_when_neither_present() {
+    fn parse_configured_num_ctx_returns_full_window() {
+        let json = json!({ "parameters": "num_ctx\t65536" });
+        assert_eq!(parse_configured_num_ctx_from_show(&json), Some(65536));
+        assert_eq!(parse_context_limit_from_show(&json), Some(32768));
+    }
+
+    #[test]
+    fn test_resolve_ollama_num_ctx_doubles_context_limit_fallback() {
+        let options = OllamaOptions::default();
+        let model_config = ModelConfig::new("m").with_context_limit(Some(28_000));
+        assert_eq!(
+            resolve_ollama_num_ctx(&options, &model_config, None),
+            Some(56_000)
+        );
+    }
+
+    #[test]
+    fn test_resolve_ollama_num_ctx_prefers_show_configured() {
+        let options = OllamaOptions::default();
+        let model_config = ModelConfig::new("m").with_context_limit(Some(28_000));
+        assert_eq!(
+            resolve_ollama_num_ctx(&options, &model_config, Some(65_536)),
+            Some(65_536)
+        );
+    }
+
+    #[test]
+        fn parse_context_limit_returns_none_when_neither_present() {
         let json = serde_json::json!({ "modelfile": "FROM qwen3" });
         assert_eq!(parse_context_limit_from_show(&json), None);
     }
